@@ -517,7 +517,10 @@ function Restore-ProjectEngineSnapshot {
 }
 
 function Test-PresetEngineArguments {
-    param([pscustomobject]$ResolvedPreset)
+    param(
+        [pscustomobject]$ResolvedPreset,
+        [switch]$InheritConsole
+    )
 
     if ($ResolvedPreset.EngineName -ine "winws2.exe") { return }
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -525,7 +528,7 @@ function Test-PresetEngineArguments {
     $info.Arguments = Join-CommandLineArguments -Arguments ([string[]](@("--dry-run") + @($ResolvedPreset.Arguments)))
     $info.WorkingDirectory = $ResolvedPreset.BinDir
     $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
+    $info.CreateNoWindow = -not $InheritConsole
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker"

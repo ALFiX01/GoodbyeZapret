@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0" >nul 2>&1
-:: Copyright (C) 2025 ALFiX, Inc.
+:: Copyright (C) 2026 ALFiX, Inc.
 :: Any tampering with the program code is forbidden (Запрещены любые вмешательства)
 
 :: Запуск от имени админа

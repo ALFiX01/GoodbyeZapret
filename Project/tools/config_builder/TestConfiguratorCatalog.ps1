@@ -24,7 +24,8 @@ function Test-Selection([string[]]$selection) {
     $maxAttempts = 3
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         try {
-            Test-PresetEngineArguments $resolved
+            # Share the CI console across dry runs instead of starting each process without it.
+            Test-PresetEngineArguments $resolved -InheritConsole
             return
         }
         catch {
