@@ -538,7 +538,11 @@ function Test-PresetEngineArguments {
             throw "winws2 --dry-run timed out."
         }
         if ($process.ExitCode -ne 0) {
-            throw "winws2 --dry-run failed ($($process.ExitCode)): $($stderr.Result.Trim()) $($stdout.Result.Trim())"
+            $exitCode = $process.ExitCode
+            $message = "winws2 --dry-run failed ($exitCode): $($stderr.Result.Trim()) $($stdout.Result.Trim())"
+            $failure = [InvalidOperationException]::new($message)
+            $failure.Data['WinwsExitCode'] = $exitCode
+            throw $failure
         }
     }
     finally { $process.Dispose() }

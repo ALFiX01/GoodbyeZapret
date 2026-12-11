@@ -19,7 +19,22 @@ $checked = 0
 function Test-Selection([string[]]$selection) {
     & $builder @selection --no-save --no-overlap-report --output $file
     if ($LASTEXITCODE -ne 0) { throw "Builder exit code $LASTEXITCODE" }
-    Test-PresetEngineArguments (Resolve-Preset $file $Root)
+    $resolved = Resolve-Preset $file $Root
+    $dllInitFailed = [int]0xC0000142
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            Test-PresetEngineArguments $resolved
+            return
+        }
+        catch {
+            if ($_.Exception.Data['WinwsExitCode'] -ne $dllInitFailed -or $attempt -eq $maxAttempts) {
+                throw
+            }
+            Write-Warning "winws2 DLL initialization failed (0xC0000142) for $($selection -join ' '). Retrying after $attempt second(s)."
+            Start-Sleep -Seconds $attempt
+        }
+    }
 }
 
 try {
