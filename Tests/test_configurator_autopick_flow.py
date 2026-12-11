@@ -22,12 +22,12 @@ def section(name):
 
 class ConfiguratorAutoPickerFlowTest(unittest.TestCase):
     def test_configurator_install_aborts_when_builder_fails(self):
-        """A failed build must not fall through to an old ConfiguratorFix file."""
+        """Only a successful staged install updates the active service selection."""
         install = section("ConfiguratorInstallAutostart")
-        build = install.index("call :BuildConfiguratorFix")
-        resolve = install.index("call :ResolveConfiguratorFixConfig")
-        self.assertIn("if errorlevel 1", install[build:resolve])
-        self.assertLess(install.index("if errorlevel 1", build), resolve)
+        apply = install.index("call :ApplyConfigurator InstallService")
+        write = install.index("call :WriteConfig GoodbyeZapret_Config")
+        self.assertIn("if errorlevel 1", install[apply:write])
+        self.assertIn("goto MENU", install[apply:write])
 
     def test_service_config_is_committed_only_after_running(self):
         """The persisted active config must describe a service that actually started."""

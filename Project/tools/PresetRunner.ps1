@@ -17,6 +17,8 @@ param(
 
     [switch]$NoTray,
 
+    [switch]$LoadFunctions,
+
     [int]$ErrorDisplaySeconds = 10,
 
     [switch]$Quiet
@@ -100,12 +102,12 @@ function Resolve-ExistingPath {
 function Get-RunnerLogPath {
     param([string]$ProjectDir)
 
-    $commonAppData = [Environment]::GetFolderPath("CommonApplicationData")
+    $commonAppData = $env:ProgramData
     if ($Mode -eq "Service" -and -not [string]::IsNullOrWhiteSpace($commonAppData)) {
         $logDir = Join-Path $commonAppData "GoodbyeZapret\logs"
     }
     else {
-        $appData = [Environment]::GetFolderPath("ApplicationData")
+        $appData = $env:APPDATA
         if (-not [string]::IsNullOrWhiteSpace($appData)) {
             $logDir = Join-Path $appData "GoodbyeZapret\logs"
         }
@@ -423,17 +425,18 @@ function Stop-ProjectEngineProcesses {
             $process = $_
             try {
                 $processPath = [System.IO.Path]::GetFullPath($process.Path)
-                if (-not $processPath.StartsWith($binDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    Write-RunnerLog -ProjectDir $ProjectDir -Message "Leaving external process $($process.ProcessName) PID $($process.Id) untouched"
-                    return
-                }
-
-                Write-RunnerLog -ProjectDir $ProjectDir -Message "Stopping project process $($process.ProcessName) PID $($process.Id)"
-                Stop-Process -Id $process.Id -Force -ErrorAction Stop
-                $process.WaitForExit(3000) | Out-Null
             }
             catch {
-                Write-RunnerLog -ProjectDir $ProjectDir -Level "WARN" -Message "Failed to inspect or stop $($process.ProcessName) PID $($process.Id): $($_.Exception.Message)"
+                Write-RunnerLog -ProjectDir $ProjectDir -Level "WARN" -Message "Could not identify $processName PID $($process.Id): $($_.Exception.Message)"
+                return
+            }
+            if (-not $processPath.StartsWith($binDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+            if (-not $process.HasExited) {
+                Write-RunnerLog -ProjectDir $ProjectDir -Message "Stopping project process $processName PID $($process.Id)"
+                Stop-Process -InputObject $process -Force -ErrorAction Stop
+                if (-not $process.WaitForExit(3000)) { throw "$processName PID $($process.Id) did not stop." }
             }
         }
     }
@@ -448,6 +451,10 @@ function Start-PresetProcess {
         [string]$ProjectDir
     )
 
+    $runningService = Get-Service -Name GoodbyeZapret -ErrorAction SilentlyContinue
+    if ($runningService -and $runningService.Status -ne 'Stopped') {
+        throw "GoodbyeZapret service is active. Stop it or apply the configuration through the service menu."
+    }
     Stop-ProjectEngineProcesses -ProjectDir $ProjectDir
     Invoke-DnsFlush -ProjectDir $ProjectDir
 
@@ -456,35 +463,21 @@ function Start-PresetProcess {
     Write-RunnerLog -ProjectDir $ProjectDir -Message ("Mode: " + $Mode)
 
     $engineArguments = Join-CommandLineArguments -Arguments ([string[]]$ResolvedPreset.Arguments)
-    $engineCommand = (ConvertTo-CommandLineArgument -Value $ResolvedPreset.EnginePath)
-    if (-not [string]::IsNullOrWhiteSpace($engineArguments)) {
-        $engineCommand += " " + $engineArguments
-    }
-    $engineOutputLog = Join-Path (Split-Path -Parent (Get-RunnerLogPath $ProjectDir)) "engine.log"
-    $engineCommand += " >>" + (ConvertTo-CommandLineArgument -Value $engineOutputLog) + " 2>&1"
-
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
-    $startInfo.Arguments = "/d /s /c " + (ConvertTo-CommandLineArgument -Value $engineCommand)
-    $startInfo.WorkingDirectory = $ResolvedPreset.BinDir
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-
-    $process = [System.Diagnostics.Process]::Start($startInfo)
+    $logDir = Split-Path -Parent (Get-RunnerLogPath $ProjectDir)
+    $process = Start-Process -FilePath $ResolvedPreset.EnginePath -ArgumentList $engineArguments `
+        -WorkingDirectory $ResolvedPreset.BinDir -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput (Join-Path $logDir "engine.log") `
+        -RedirectStandardError (Join-Path $logDir "engine-error.log")
     if ($null -eq $process) {
         throw "Failed to start engine process."
     }
-    Start-Sleep -Milliseconds 700
-
-    if ($process.HasExited) {
+    if ($process.WaitForExit(1500)) {
         $message = "Engine exited during startup with code $($process.ExitCode)."
         Write-RunnerLog -ProjectDir $ProjectDir -Level "ERROR" -Message $message
         throw $message
     }
 
-    $engineProcessName = Get-ProcessNameFromExe -ExeName $ResolvedPreset.EngineName
-    $engineProcess = Get-Process -Name $engineProcessName -ErrorAction SilentlyContinue | Select-Object -First 1
-    $enginePid = if ($engineProcess) { $engineProcess.Id } else { $process.Id }
+    $enginePid = $process.Id
 
     Write-RunnerLog -ProjectDir $ProjectDir -Message ("Engine started with PID " + $enginePid)
 
@@ -493,13 +486,62 @@ function Start-PresetProcess {
         if (Test-Path -LiteralPath $trayPath) {
             $trayRunning = Get-Process -Name "GoodbyeZapretTray" -ErrorAction SilentlyContinue
             if (-not $trayRunning) {
-                Start-Process -FilePath $trayPath | Out-Null
-                Write-RunnerLog -ProjectDir $ProjectDir -Message "Tray started"
+                try { Start-Process -FilePath $trayPath -WindowStyle Hidden }
+                catch { Write-RunnerLog -ProjectDir $ProjectDir -Level "WARN" -Message $_.Exception.Message }
             }
         }
     }
 
     Write-RunnerMessage -Level "OK" -Message ("Started " + $ResolvedPreset.EngineName + " with PID " + $enginePid)
+    return $process
+}
+
+function Get-ProjectEngineSnapshot {
+    param([string]$ProjectDir, [uint32]$ServicePid)
+    $bin = Join-Path $ProjectDir 'bin'
+    Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'" |
+        Where-Object {
+            $_.ExecutablePath -and (Split-Path -Parent $_.ExecutablePath) -ieq $bin -and
+            (-not $ServicePid -or $_.ParentProcessId -ne $ServicePid)
+        }
+}
+
+function Restore-ProjectEngineSnapshot {
+    param([object[]]$Snapshot, [string]$ProjectDir)
+    foreach ($old in $Snapshot) {
+        if (Get-Process -Id $old.ProcessId -ErrorAction SilentlyContinue) { continue }
+        $arguments = [regex]::Replace($old.CommandLine, '^\s*(?:"[^"]+"|\S+)\s*', '')
+        Start-Process -FilePath $old.ExecutablePath -ArgumentList $arguments `
+            -WorkingDirectory (Join-Path $ProjectDir 'bin') -WindowStyle Hidden
+    }
+}
+
+function Test-PresetEngineArguments {
+    param([pscustomobject]$ResolvedPreset)
+
+    if ($ResolvedPreset.EngineName -ine "winws2.exe") { return }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $ResolvedPreset.EnginePath
+    $info.Arguments = Join-CommandLineArguments -Arguments ([string[]](@("--dry-run") + @($ResolvedPreset.Arguments)))
+    $info.WorkingDirectory = $ResolvedPreset.BinDir
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker"
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(15000)) {
+            $process.Kill()
+            throw "winws2 --dry-run timed out."
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "winws2 --dry-run failed ($($process.ExitCode)): $($stderr.Result.Trim()) $($stdout.Result.Trim())"
+        }
+    }
+    finally { $process.Dispose() }
 }
 
 function Start-PresetServiceHost {
@@ -719,7 +761,8 @@ function Invoke-ValidateAll {
     $failed = 0
     foreach ($file in $uniquePresetFiles | Sort-Object FullName) {
         try {
-            $null = Resolve-Preset -Preset $file.FullName -ProjectDir $ProjectDir
+            $resolved = Resolve-Preset -Preset $file.FullName -ProjectDir $ProjectDir
+            Test-PresetEngineArguments $resolved
             Write-Host ("OK     " + $file.FullName.Substring($ProjectDir.Length).TrimStart("\"))
         }
         catch {
@@ -734,6 +777,8 @@ function Invoke-ValidateAll {
 
     return 0
 }
+
+if ($LoadFunctions) { return }
 
 try {
     if (-not $ProjectDir) {
@@ -756,6 +801,7 @@ try {
     }
 
     $resolvedPreset = Resolve-Preset -Preset $Preset -ProjectDir $ProjectDir
+    Test-PresetEngineArguments $resolvedPreset
 
     if ($ValidateOnly) {
         Write-RunnerMessage -Level "OK" -Message ("Preset is valid: " + $resolvedPreset.PresetPath)
@@ -767,7 +813,14 @@ try {
         Start-PresetServiceHost -ResolvedPreset $resolvedPreset -ProjectDir $ProjectDir
     }
     else {
-        Start-PresetProcess -ResolvedPreset $resolvedPreset -ProjectDir $ProjectDir
+        $previousEngines = @(Get-ProjectEngineSnapshot -ProjectDir $ProjectDir)
+        try {
+            $null = Start-PresetProcess -ResolvedPreset $resolvedPreset -ProjectDir $ProjectDir
+        }
+        catch {
+            Restore-ProjectEngineSnapshot -Snapshot $previousEngines -ProjectDir $ProjectDir
+            throw
+        }
     }
     exit 0
 }

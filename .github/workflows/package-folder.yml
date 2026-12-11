@@ -13,7 +13,23 @@ permissions:
   contents: write
 
 jobs:
+  validate-configurator:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test configurator builder
+        run: python -m unittest discover -s Tests
+      - name: Validate configurator catalog and combinations
+        shell: pwsh
+        run: ./Project/tools/config_builder/TestConfiguratorCatalog.ps1
+      - name: Verify configurator switching and rollback
+        shell: pwsh
+        run: ./Tests/test_configurator_transaction.ps1
+
   package:
+    needs: validate-configurator
     runs-on: ubuntu-latest
     env:
       SOURCE_DIR: Project

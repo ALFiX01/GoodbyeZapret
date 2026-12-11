@@ -108,9 +108,16 @@ end
 function is_dpi_redirect(hostname, location)
 	local ds = dissect_url(location)
 	if ds and ds.domain then
-		local sld1 = dissect_nld(hostname,2)
-		local sld2 = dissect_nld(ds.domain,2)
-		return sld2 and sld1~=sld2 and true or false
+		-- strip brackets
+		local h1 = string.match(hostname, "^%[(.*)%]$") or hostname
+		local h2 = string.match(ds.domain, "^%[(.*)%]$") or ds.domain
+		local ip1, ip2 = pton(h1), pton(h2)
+		if ip1 or ip2 then
+			return ip1 ~= ip2
+		end
+		local sld1 = dissect_nld(h1,2)
+		local sld2 = dissect_nld(h2,2)
+		return sld1 and sld2 and string.lower(sld1)~=string.lower(sld2) or (not sld1 or not sld2) and string.lower(h1)~=string.lower(h2)
 	end
 	return false
 end
@@ -301,9 +308,10 @@ end
 -- each orchestrated instance must have strategy=N arg, where N starts from 1 and increment without gaps
 -- if 'final' arg is present in an orchestrated instance it stops rotation
 -- arg: fails=N - failture count threshold. default is 3
--- arg: time=<sec> - if last failure happened earlier than `maxtime` seconds ago - reset failure counter. default is 60.
+-- arg: time=<sec> - if last failure happened earlier than `time` seconds ago - reset failure counter. default is 60.
 -- arg: success_detector - success detector function name
 -- arg: failure_detector - failure detector function name
+-- arg: key - a string - table name inside autostate table. to allow multiple orchestrator instances to use single host storage
 -- arg: hostkey - hostkey generator function name
 -- args for failure detector - see standard_failure_detector or your own detector
 -- args for success detector - see standard_success_detector or your own detector
@@ -409,7 +417,7 @@ end
 function cond_tcp_has_ts(desync)
 	return desync.dis.tcp and find_tcp_option(desync.dis.tcp.options, TCP_KIND_TS)
 end
--- exec lua code in "code" arg and return it's result
+-- exec lua code in "cond_code" arg and return it's result
 function cond_lua(desync)
 	if not desync.arg.cond_code then
 		error("cond_lua: no 'cond_code' parameter")
@@ -463,7 +471,7 @@ function condition(ctx, desync)
 end
 -- execute further desync instances.
 -- each instance must have "cond" arg and may optionally have "cond_neg" arg.
--- "cond" - condition function.  "neg" - invert condition function result
+-- "cond" - condition function.  "cond_neg" - invert condition function result
 -- arg: instances - how many instances execute conditionally. all if not defined
 function per_instance_condition(ctx, desync)
 	orchestrate(ctx, desync)
@@ -503,8 +511,8 @@ end
 -- test case : --in-range=-s1 --lua-desync=circular --lua-desync=stopif:iff=cond_random:strategy=1 --lua-desync=argdebug:strategy=1 --lua-desync=argdebug:strategy=2
 function stopif(ctx, desync)
 	require_iff(desync, "stopif")
-	orchestrate(ctx, desync)
 	if logical_xor(_G[desync.arg.iff](desync), desync.arg.neg) then
+		orchestrate(ctx, desync)
 		DLOG("stopif: true")
 		plan_clear(desync)
 	else
@@ -546,6 +554,7 @@ function repeater(ctx, desync)
 	end
 	-- save plan copy
 	local plancopy = deepcopy(desync.plan)
+	local repeater_instance = get_desync_instance_id(desync)
 	for r=1,repeats do
 		if not logical_xor(_G[iff](desync), neg) then
 			DLOG("repeater: break by iff")
@@ -560,6 +569,9 @@ function repeater(ctx, desync)
 		until #desync.plan <= ct_end
 		-- rollback desync plan
 		desync.plan = deepcopy(plancopy)
+		-- roolback instance id and args
+		apply_execution_plan(desync, repeater_instance)
+		-- save any other changes in desync. they can be used by iff function
 	end
 	-- remove repeated instances from desync plan
 	for i=1,instances do

@@ -3835,3 +3835,347 @@ function desync_combo(ctx, desync)
 		end
 	end
 end
+
+-- Additional preset strategies from the local winws2 preset collection.
+function white_seqovl(ctx, desync)
+	if not desync.arg.sni or #desync.arg.sni==0 then
+		error("white_seqovl: 'sni' arg required")
+	end
+	local sample = desync.arg.blob or "fake_default_tls"
+	-- blob у multisplit значит «отправить вместо настоящих данных», образец туда попасть не должен
+	desync.arg.blob = nil
+	desync.arg.payload = "tls_client_hello"
+	if desync.dis.tcp and desync.outgoing and desync.l7payload=="tls_client_hello" and replay_first(desync) then
+		local hello = desync.reasm_data or desync.dis.payload
+		local base = blob(desync, sample)
+		local pat = tls_mod(base, "rnd,dupsid,padencap,sni="..desync.arg.sni, hello)
+		if not pat then
+			-- padencap не применить, если padding в образце не последнее расширение
+			DLOG("white_seqovl: padencap failed for '"..sample.."'. sending white hello without it")
+			pat = tls_mod(base, "rnd,dupsid,sni="..desync.arg.sni, hello)
+		end
+		if pat then
+			desync.white_hello = pat
+			desync.arg.seqovl = tostring(#pat)
+			desync.arg.seqovl_pattern = "white_hello"
+			DLOG("white_seqovl: sni="..desync.arg.sni.." seqovl="..#pat)
+		else
+			DLOG_ERR("white_seqovl: blob '"..sample.."' is not a tls client hello with sni. plain multisplit")
+		end
+	end
+	return multisplit(ctx, desync)
+end
+
+-- отложенная отправка заранее собранного пакета (slowsplit, tlsrec)
+function slowsplit_timer(name, data)
+	rawsend_dissect_segmented(data.desync, data.desync.dis)
+end
+-- отправить куски данных соединения. parts : список { off = смещение от base_seq, data = байты }
+-- куски уходят по порядку списка. delay : пауза между кусками в мс, first : пауза перед первым
+local function slowsplit_send(desync, base_seq, parts, delay, first, tname)
+	for n, p in ipairs(parts) do
+		local c = {}
+		for k, v in pairs(desync) do c[k] = v end
+		c.dis = deepcopy(desync.dis)
+		c.plan, c.replay, c.reasm_data = nil, nil, nil
+		if desync.track then
+			c.track = {}
+			for k, v in pairs(desync.track) do c.track[k] = v end
+			c.track.lua_state = {}
+		end
+		local arg = {}
+		for k,v in pairs(desync.arg) do arg[k] = v end
+		c.arg = arg
+		c.dis.payload = p.data
+		c.dis.tcp.th_seq = (base_seq + p.off) % 4294967296
+		local when = first + (n-1)*delay
+		if when>0 then
+			timer_set(tname.."_"..n, "slowsplit_timer", when, true, {desync = c})
+		elseif not rawsend_dissect_segmented(c, c.dis) then
+			return false
+		end
+	end
+	return true
+end
+
+-- fake_close - ложное закрытие соединения перед настоящими данными.
+-- Пакет с флагами RST или FIN доходит до фильтра, но не до сервера (нужен fooling :
+-- badsum, ip_ttl, ip_autottl, tcp_md5). Фильтр считает соединение закрытым и перестаёт за ним следить.
+--
+-- standard args : direction, payload, fooling, ip_id, rawsend, reconstruct, ipfrag
+-- arg : flags=<буквы> - флаги пакета : R=RST F=FIN A=ACK S=SYN P=PSH. по умолчанию RA
+-- arg : shift=N - прибавить N к номеру последовательности. по умолчанию 0
+-- arg : repeats=N - сколько раз отправить
+function fake_close(ctx, desync)
+	if not desync.dis.tcp then
+		if not desync.dis.icmp then instance_cutoff_shim(ctx, desync) end
+		return
+	end
+	direction_cutoff_opposite(ctx, desync)
+	if direction_check(desync) and payload_check(desync) then
+		if replay_first(desync) then
+			local bits = { R = TH_RST, F = TH_FIN, A = TH_ACK, S = TH_SYN, P = TH_PUSH }
+			local sflags = string.upper(desync.arg.flags or "RA")
+			local flags = 0
+			for ch in string.gmatch(sflags, ".") do
+				if not bits[ch] then error("fake_close: unknown flag '"..ch.."'") end
+				flags = bitor(flags, bits[ch])
+			end
+			local dis = deepcopy(desync.dis)
+			dis.payload = ""
+			dis.tcp.th_flags = flags
+			local shift = tonumber(desync.arg.shift) or 0
+			if shift~=0 then dis.tcp.th_seq = (dis.tcp.th_seq + shift) % 4294967296 end
+			apply_fooling(desync, dis)
+			apply_ip_id(desync, dis, nil, "none")
+			DLOG("fake_close: flags="..sflags.." shift="..shift)
+			rawsend_dissect_ipfrag(dis, desync_opts(desync))
+		else
+			DLOG("fake_close: not acting on further replay pieces")
+		end
+	end
+end
+
+-- slowsplit - разрезать данные на части и отправить их с паузами.
+-- Фильтр не держит недособранные куски долго. Подделок нет : серверу приходит обычный поток.
+--
+-- standard args : direction, payload, fooling, ip_id, rawsend, reconstruct, ipfrag
+-- arg : pos=<posmarker list> - места разреза. по умолчанию "1,midsld"
+-- arg : delay=<мс> - пауза между частями. по умолчанию 60
+-- arg : first=<мс> - пауза перед первой частью. по умолчанию 0
+-- arg : disorder - отправлять части с конца
+-- arg : nodrop - не выбрасывать исходный пакет
+function slowsplit(ctx, desync)
+	if not desync.dis.tcp then
+		if not desync.dis.icmp then instance_cutoff_shim(ctx, desync) end
+		return
+	end
+	direction_cutoff_opposite(ctx, desync)
+	local data = desync.reasm_data or desync.dis.payload
+	if #data>0 and direction_check(desync) and payload_check(desync) then
+		if replay_first(desync) then
+			local pos = resolve_multi_pos(data, desync.l7payload, desync.arg.pos or "1,midsld")
+			delete_pos_1(pos)
+			if #pos>0 then
+				local parts = {}
+				for i=0,#pos do
+					local pos_start = pos[i] or 1
+					local pos_end = i<#pos and pos[i+1]-1 or #data
+					local part = { off = pos_start-1, data = string.sub(data,pos_start,pos_end) }
+					if desync.arg.disorder then
+						table.insert(parts, 1, part)
+					else
+						table.insert(parts, part)
+					end
+				end
+				local delay = tonumber(desync.arg.delay) or 60
+				local first = tonumber(desync.arg.first) or 0
+				if b_debug then DLOG("slowsplit: "..#parts.." parts delay="..delay.." first="..first..(desync.arg.disorder and " disorder" or "")) end
+				if not slowsplit_send(desync, desync.dis.tcp.th_seq, parts, delay, first, desync_timer_name(desync)) then
+					return VERDICT_PASS
+				end
+				replay_drop_set(desync)
+				return desync.arg.nodrop and VERDICT_PASS or VERDICT_DROP
+			else
+				DLOG("slowsplit: no valid split positions")
+			end
+		else
+			DLOG("slowsplit: not acting on further replay pieces")
+		end
+		if replay_drop(desync) then
+			return desync.arg.nodrop and VERDICT_PASS or VERDICT_DROP
+		end
+	end
+end
+
+-- tlsrec - разрезать ClientHello на несколько TLS-записей : имя сайта рвётся внутри самого TLS.
+-- Сервер склеивает записи сам. Каждая новая запись добавляет в поток 5 байт заголовка, поэтому
+-- номера TCP у клиента и сервера расходятся. Функция до конца соединения исправляет их в каждом
+-- пакете : seq в исходящих, ack и SACK во входящих.
+-- Нужны conntrack, --wf-tcp-in, --in-range=a, --payload=all и out-range без ограничения.
+--
+-- standard args : fooling, ip_id, rawsend, reconstruct, ipfrag
+-- arg : pos=<posmarker list> - места разреза внутри записи. по умолчанию "midsld"
+-- arg : delay=<мс> - пауза между записями. по умолчанию 0
+-- arg : oneseg - не делить записи по отдельным TCP-пакетам
+local function tlsrec_hello(desync, st)
+	local parts = {}
+	if st.oneseg then
+		parts[1] = { off = 0, data = st.data }
+	else
+		local off = 0
+		for i, rec in ipairs(st.recs) do
+			parts[i] = { off = off, data = rec }
+			off = off + #rec
+		end
+	end
+	st.nsend = (st.nsend or 0) + 1
+	return slowsplit_send(desync, st.start, parts, st.delay, 0, desync.func_instance.."_"..st.start.."_"..st.nsend)
+end
+function tlsrec_stream(ctx, desync)
+	local tcp = desync.dis.tcp
+	local ls = desync.track and desync.track.lua_state
+	if not tcp or not ls then
+		if not desync.dis.icmp then instance_cutoff_shim(ctx, desync) end
+		return
+	end
+	local st = ls.gz_tlsrec_stream
+	if not desync.outgoing then
+		if not st or bitand(tcp.th_flags, TH_ACK)==0 then return end
+		-- сервер считает байты вместе с добавленными заголовками. вернуть номера к счёту клиента
+		local function fix(n)
+			local rel = (n - st.start) % 4294967296
+			if rel==0 or rel>=2147483648 then return n end
+			if rel >= st.olen + st.delta then return (n - st.delta) % 4294967296 end
+			-- приветствие принято частично : для клиента это "ещё ничего не принято"
+			return st.start
+		end
+		local changed = false
+		local ack = fix(tcp.th_ack)
+		if ack~=tcp.th_ack then
+			tcp.th_ack = ack
+			changed = true
+		end
+		local i = find_tcp_option(tcp.options, TCP_KIND_SACK)
+		if i then
+			local d = tcp.options[i].data
+			local out = ""
+			for p=1,#d-3,4 do
+				local a,b,c,e = string.byte(d, p, p+3)
+				local n = fix(((a*256+b)*256+c)*256+e)
+				out = out..string.char(math.floor(n/16777216)%256, math.floor(n/65536)%256, math.floor(n/256)%256, n%256)
+			end
+			if out~=d then
+				tcp.options[i].data = out
+				changed = true
+			end
+		end
+		if changed then return VERDICT_MODIFY end
+		return
+	end
+
+	if desync.replay and not replay_first(desync) then
+		-- остальные части собранного приветствия : оно уже отправлено целиком
+		if st then return VERDICT_DROP end
+		return
+	end
+	if st then
+		local rel = (tcp.th_seq - st.start) % 4294967296
+		if rel>=2147483648 then return end
+		if rel >= st.olen then
+			tcp.th_seq = (tcp.th_seq + st.delta) % 4294967296
+			return VERDICT_MODIFY
+		end
+		if #desync.dis.payload>0 then
+			-- Windows повторяет приветствие : отправить разрезанное заново
+			DLOG("tlsrec: hello retransmission")
+			tlsrec_hello(desync, st)
+			return VERDICT_DROP
+		end
+		return
+	end
+	local data = desync.reasm_data or desync.dis.payload
+	if #data==0 then return end
+	if desync.l7payload~="tls_client_hello" or #data<50 or string.byte(data,1)~=0x16
+		or (string.byte(data,4)*256 + string.byte(data,5)) ~= #data-5
+	then
+		-- не TLS или запись не одна : в этом соединении делать нечего
+		DLOG("tlsrec: not a single-record tls client hello. cutoff")
+		instance_cutoff_shim(ctx, desync)
+		return
+	end
+	local pos = resolve_multi_pos(data, desync.l7payload, desync.arg.pos or "midsld")
+	local cut = {}
+	for i=1,#pos do
+		-- в первой записи остаётся не меньше 4 байт : заголовок сообщения handshake не рвётся
+		if pos[i]>=10 and pos[i]<=#data and pos[i]~=cut[#cut] then cut[#cut+1] = pos[i] end
+	end
+	if #cut==0 then
+		DLOG("tlsrec: no valid split positions. cutoff")
+		instance_cutoff_shim(ctx, desync)
+		return
+	end
+	local hdr = string.sub(data, 1, 3)
+	local recs = {}
+	for i=0,#cut do
+		local chunk = string.sub(data, cut[i] or 6, i<#cut and cut[i+1]-1 or #data)
+		recs[#recs+1] = hdr..string.char(math.floor(#chunk/256), #chunk%256)..chunk
+	end
+	st = {
+		start = tcp.th_seq, olen = #data, delta = 5*#cut,
+		recs = recs, data = table.concat(recs),
+		delay = tonumber(desync.arg.delay) or 0, oneseg = desync.arg.oneseg
+	}
+	if b_debug then DLOG("tlsrec: "..#recs.." records. stream grows by "..st.delta.." bytes") end
+	if not tlsrec_hello(desync, st) then return end
+	ls.gz_tlsrec_stream = st
+	return VERDICT_DROP
+end
+
+-- Малое окно только на начало ответа сервера, потом — настоящее (ТСПУ, октябрь 2026).
+-- Фильтр режет TLS с части адресов по первым байтам ответа сервера, но читает ответ только
+-- в пределах окна приёма клиента: при окне в 1-2 байта он не узнаёт подпись TLS и пропускает.
+-- wssize из zapret-antidpi занижает множитель окна в SYN, а множитель задаётся один раз на всё
+-- соединение: после cutoff сервер читает каждое окно клиента в 2^(настоящий-заниженный) раз
+-- меньше задуманного, и скорость падает в десятки раз. Здесь окно и множитель занижаются так же,
+-- но после того как клиент подтвердил первые байты ответа сервера, каждое исходящее th_win
+-- умножается обратно на 2^(настоящий-заниженный), не больше 65535.
+-- Нужен каждый исходящий пакет соединения, а пустые подтверждения WinDivert ловит только с
+-- --wf-tcp-empty=1. В профиле — --out-range=a и --payload=all перед этой функцией. Нужен учёт
+-- соединения (track): без него функция отключается.
+-- standard args : direction
+-- arg : wsize - окно на начало соединения (по умолчанию 1)
+-- arg : scale - множитель в SYN (по умолчанию 1)
+-- arg : open - сколько байт ответа сервера должно быть подтверждено, чтобы открыть окно (по умолчанию 1)
+function wssize_ramp(ctx, desync)
+	local dis = desync.dis
+	if not dis.tcp then
+		if not dis.icmp then instance_cutoff_shim(ctx, desync) end
+		return
+	end
+	direction_cutoff_opposite(ctx, desync)
+	if not direction_check(desync) then return end
+	local track = desync.track
+	if not track then
+		instance_cutoff_shim(ctx, desync)
+		return
+	end
+	local tcp = dis.tcp
+	local st = track.lua_state
+	local wsize = tonumber(desync.arg.wsize) or 1
+	local fake = tonumber(desync.arg.scale) or 1
+	if bitand(tcp.th_flags, TH_SYN) ~= 0 then
+		local i = find_tcp_option(tcp.options, TCP_KIND_SCALE)
+		if not i then
+			-- Без множителя занижать нечего: сервер и так видит окно как есть.
+			instance_cutoff_shim(ctx, desync)
+			return
+		end
+		local real = u8(tcp.options[i].data)
+		st.wssize_ramp_shift = real > fake and (real - fake) or 0
+		if real > fake then tcp.options[i].data = bu8(fake) end
+		tcp.th_win = wsize
+		if b_debug then DLOG("wssize_ramp: SYN scale "..real.." => "..fake..", window "..wsize) end
+		return VERDICT_MODIFY
+	end
+	local shift = st.wssize_ramp_shift
+	if not shift then
+		-- SYN этого соединения не видели: настоящего множителя не знаем.
+		instance_cutoff_shim(ctx, desync)
+		return
+	end
+	local server = track.pos and track.pos.server and track.pos.server.tcp
+	local acked = 0
+	if server and server.seq0 then
+		acked = (tcp.th_ack - server.seq0 - 1) % 4294967296
+		if acked >= 2147483648 then acked = 0 end
+	end
+	if acked < (tonumber(desync.arg.open) or 1) then
+		tcp.th_win = wsize
+		return VERDICT_MODIFY
+	end
+	if shift == 0 then return end
+	local win = math.floor(tcp.th_win * 2^shift)
+	tcp.th_win = win > 65535 and 65535 or win
+	return VERDICT_MODIFY
+end

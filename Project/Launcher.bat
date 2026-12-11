@@ -32,8 +32,8 @@ set "ParentDirPath=%ParentDirPathForCheck%"
 
 
 :: Version information   Stable / Beta / Alpha
-set "Current_GoodbyeZapret_version=4.3.0"
-set "Current_GoodbyeZapret_version_code=4A3F2"
+set "Current_GoodbyeZapret_version=4.3.1"
+set "Current_GoodbyeZapret_version_code=4A31F1"
 set "branch=Stable"
 set "beta_code=0"
 
@@ -1295,17 +1295,17 @@ for /f "usebackq tokens=1* delims=|" %%A in ("%ConfigListFile%") do (
         echo.
         echo  %COL%[90m────────────────────────────────────────────────────────%COL%[37m
         echo  %COL%[96m[!ReadyAutoIndex!/!ConfigListCount!]%COL%[37m !ReadyAutoLabel!
-        call :ReadyConfigAutoStopRunning
-
         if /I "!ReadyAutoExt!"==".txt" (
-            call :StartTextPreset "%ParentDirPath%\configs\!ReadyAutoRel!"
+            call :ValidateTextPreset "%ParentDirPath%\configs\!ReadyAutoRel!"
+            if not errorlevel 1 (
+                call :ReadyConfigAutoStopRunning
+                call :StartTextPreset "%ParentDirPath%\configs\!ReadyAutoRel!"
+            )
         ) else (
+            call :ReadyConfigAutoStopRunning
             start "" "%ParentDirPath%\configs\!ReadyAutoRel!"
+            call :WaitForBypassProcess 8 Interactive
         )
-
-        set "ReadyAutoWait=8"
-        if /I "!ReadyAutoExt!"==".txt" set "ReadyAutoWait=15"
-        call :WaitForBypassProcess !ReadyAutoWait! Interactive
         if errorlevel 1 (
             echo  %COL%[91m[FAIL]%COL%[37m Процесс обхода не запустился.
         ) else (
@@ -1415,6 +1415,14 @@ echo  %COL%[90m Нажмите любую клавишу для подтверж
 echo.
 pause >nul 2>&1
 
+REM Validate text presets before stopping the active service.
+for %%P in ("!batRel!") do if /I "%%~xP"==".txt" (
+    call :ValidateTextPreset "%ParentDirPath%\configs\!batRel!"
+    if errorlevel 1 (
+        pause >nul
+        goto MainMenu
+    )
+)
 REM Clean up existing service before installing new one
 call :remove_service_before_installing
 if errorlevel 1 goto :end
@@ -1833,42 +1841,19 @@ if defined VPNServices (
 REM === Проверка DNS серверов ===
 set "DNSCheckResult=Ok"
 set "DNSCheckTips="
-set "dnsfound=0"
-set "dns_configured=0"
-
-REM Проверяем наличие настроенных DNS серверов (WMIC, затем PowerShell как запасной вариант)
-for /f "skip=1 tokens=*" %%a in ('wmic nicconfig where "IPEnabled=true" get DNSServerSearchOrder /format:table 2^>NUL') do (
-    echo %%a | findstr /r /c:"[0-9]" >nul
-    if !errorlevel!==0 (
-        set "dns_configured=1"
-        echo %%a | findstr /i "192\.168\." >nul
-        if !errorlevel!==0 (
-            set "dnsfound=1"
-        )
-    )
-)
-
-IF !dns_configured!==0 (
-    chcp 850 >nul 2>&1
-    for /f "usebackq delims=" %%a in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; (Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Select-Object -Unique)"`) do (
-        chcp 65001 >nul 2>&1
-        set "dns_configured=1"
-        echo %%a | findstr /i "192\.168\." >nul
-        if !errorlevel!==0 (
-            set "dnsfound=1"
-        )
-    )
-)
-
-REM Если DNS не настроены или используются локальные DNS
-if !dns_configured!==0 (
+set "DNSDiagnostic=Unknown"
+chcp 850 >nul 2>&1
+for /f "usebackq delims=" %%a in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%ParentDirPath%\tools\GetDnsDiagnostic.ps1" 2^>nul`) do set "DNSDiagnostic=%%a"
+chcp 65001 >nul 2>&1
+if "!DNSDiagnostic!"=="Missing" (
     set "DNSCheckResult=Problem"
-    set "DNSCheckTips=DNS не настроены. Задайте публичные DNS ^(8.8.8.8, 8.8.4.4^)"
-) else if !dnsfound!==1 (
+    set "DNSCheckTips=DNS не настроены. Задайте публичные DNS (8.8.8.8, 8.8.4.4)"
+) else if "!DNSDiagnostic!"=="Local" (
     set "DNSCheckResult=Problem"
-    set "DNSCheckTips=Локальные DNS ^(192.168.x.x^). Задайте публичные DNS ^(8.8.8.8, 8.8.4.4^)"
-) else (
-    set "DNSCheckResult=Ok"
+    set "DNSCheckTips=Локальные DNS (192.168.x.x). Задайте публичные DNS (8.8.8.8, 8.8.4.4)"
+) else if "!DNSDiagnostic!"=="Unknown" (
+    set "DNSCheckResult=Problem"
+    set "DNSCheckTips=Не удалось определить DNS активного подключения. Проверьте настройки сети."
 )
 
 REM === Проверка IPv6 (должен быть выключен) ===
@@ -2858,7 +2843,12 @@ set "PresetToRun=%~1"
 if not defined PresetToRun exit /b 1
 chcp 850 >nul 2>&1
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ParentDirPath%\tools\PresetRunner.ps1" -Preset "%PresetToRun%" -ProjectDir "%ParentDirPath%" -Mode Interactive
-chcp 65001 >nul 2>&1  
+set "PresetExitCode=%errorlevel%"
+chcp 65001 >nul 2>&1
+exit /b %PresetExitCode%
+
+:ValidateTextPreset
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ParentDirPath%\tools\PresetRunner.ps1" -Preset "%~1" -ProjectDir "%ParentDirPath%" -ValidateOnly
 exit /b %errorlevel%
 
 :ReadyConfigAutoStopRunning
@@ -3238,70 +3228,22 @@ if /i "%opt%"=="д" goto ConfiguratorSetCDNLevel
 goto MENU
 
 :ConfiguratorInstallAutostart
-cls
-echo.
-echo  [*] Сборка стратегий в конфиг на Zapret2 / winws2.exe...
-call :BuildConfiguratorFix
+call :ApplyConfigurator InstallService
 if errorlevel 1 (
-    call :ui_err "Не удалось собрать стратегии. Автозапуск не изменён."
     pause >nul
     goto MENU
 )
-call :ResolveConfiguratorFixConfig
-if /I not "!ConfiguratorFixExt!"==".txt" (
-    call :ui_err "ConfiguratorFix.txt не найден после сборки. Автозапуск не изменён."
-    pause >nul
-    goto MENU
-)
-set "batFile=!ConfiguratorFixFile!"
-set "batRel=!ConfiguratorFixRel!"
-set "PanelBack=Configurator"
-call :remove_service_before_installing
-if errorlevel 1 goto MENU
-call :install_GZ_service
+call :WriteConfig GoodbyeZapret_Config "ConfiguratorFix"
 goto MENU
 
 :ConfiguratorRebuildRestart
-cls
-call :ui_init
-call :ui_hr
-echo   %C_TITLE%Сборка стратегий и перезапуск службы%C_RESET%
-call :ui_hr
-echo.
-call :ui_info "Собираю ConfiguratorFix на Zapret2 / winws2.exe..."
-call :BuildConfiguratorFix
+call :ApplyConfigurator RestartService
 if errorlevel 1 (
-    call :ui_err "Не удалось собрать стратегии."
     pause >nul
     goto MENU
 )
-
-call :ResolveConfiguratorFixConfig
-if not defined ConfiguratorFixRel (
-    call :ui_err "ConfiguratorFix не найден после сборки."
-    pause >nul
-    goto MENU
-)
-
-sc query "GoodbyeZapret" >nul 2>&1
-if errorlevel 1 (
-    call :ui_warn "Служба GoodbyeZapret не установлена."
-    call :ui_warn "Сначала добавьте конфигуратор в автозапуск через пункт U."
-    pause >nul
-    goto MENU
-)
-
-sc qc "GoodbyeZapret" | find /I "ConfiguratorFix" >nul 2>&1
-if errorlevel 1 (
-    call :ui_warn "Текущая служба GoodbyeZapret установлена не на ConfiguratorFix."
-    call :ui_warn "Пункт R применяет изменения только к службе, созданной из конфигуратора."
-    call :ui_warn "Используйте U, чтобы один раз установить ConfiguratorFix в службу."
-    pause >nul
-    goto MENU
-)
-
-set "QuickRestartFromConfigurator=1"
-goto QuickRestart
+call :WriteConfig GoodbyeZapret_Config "ConfiguratorFix"
+goto MENU
 
 :ConfiguratorRemoveAutostart
 set "PanelBack=Configurator"
@@ -3410,6 +3352,12 @@ if !val! gtr !ConfiguratorMax! (
 exit /b
 
 :ConfiguratorAutoPicker
+sc query "GoodbyeZapret" | find /I "RUNNING" >nul 2>&1
+if not errorlevel 1 (
+    call :ui_warn "Остановите службу GoodbyeZapret перед автоподбором."
+    pause >nul
+    goto MENU
+)
 cls
 title GoodbyeZapret - Автоподбор стратегий
 echo.
@@ -3525,7 +3473,6 @@ if !AutoFoundCount! gtr 0 (
 goto ConfiguratorAutoNotFound
 
 :ConfiguratorAutoSelectResult
-call :ConfiguratorAutoStopRunning
 set "AutoSelected="
 :ConfiguratorAutoSelectResultMenu
 set "AutoSelected="
@@ -3639,55 +3586,17 @@ goto MENU
 call :ConfiguratorAutoUpdateTitle
 echo.
 echo  [*] Модуль: !AutoName!  Стратегия: !AutoIndex! (0-!AutoMax!)
-echo  [*] Сборка временного конфига на Zapret2 / winws2.exe...
 call :BuildConfiguratorFixTemporary
-if errorlevel 1 (
-    echo  [FAIL] Не удалось собрать временный конфиг.
-    exit /b 1
-)
-
-call :ConfiguratorAutoStopRunning
-if exist "!AutoCandidatePreset!" (
-    echo  [*] Запуск временного конфига...
-    call :StartTextPreset "!AutoCandidatePreset!"
-    if errorlevel 1 exit /b 1
-    ) else (
-    echo  [FAIL] Временный конфиг не создан: !AutoCandidatePreset!
-    exit /b 1
-)
-echo  [*] Проверяем процесс обхода...
-set "AutoProcessName=Winws2.exe"
-set "AutoApplyResult=0"
-call :WaitForProcessByName "!AutoProcessName!" 3
-if errorlevel 2 (
-    set "AutoCancelRequested=1"
-    exit /b 2
-)
-if errorlevel 1 (
-    set "AutoApplyResult=1"
-    echo.
-    echo %COL%[91m ОШИБКА: Процесс обхода ^(!AutoProcessName!^) НЕ ЗАПУЩЕН. %COL%[37m
-    echo.
-) else (
-    echo  [*] Процесс обхода работает, ошибки не обнаружены
-)
-exit /b !AutoApplyResult!
+if errorlevel 1 exit /b 1
+call :StartTextPreset "!AutoCandidatePreset!"
+if errorlevel 1 exit /b 1
+call :ConfiguratorAutoCancelCheckpoint
+if errorlevel 1 exit /b 2
+exit /b 0
 
 :ConfiguratorAutoCommitCurrent
 set "AutoStartedAt="
-echo  [*] Сохранение выбранной конфигурации...
-call :BuildConfiguratorFix
-if errorlevel 1 exit /b 1
-call :ConfiguratorAutoStopRunning
-call :ResolveConfiguratorFixConfig
-if not defined ConfiguratorFixRel exit /b 1
-if /I "!ConfiguratorFixExt!"==".txt" (
-    call :StartTextPreset "%ParentDirPath%\configs\Custom\ConfiguratorFix.txt"
-    if errorlevel 1 exit /b 1
-) else (
-    start "" "%ParentDirPath%\Configs\Custom\ConfiguratorFix.bat"
-)
-call :WaitForProcessByName "Winws2.exe" 3
+call :ApplyConfigurator Interactive
 if errorlevel 1 exit /b 1
 if defined AutoCandidatePreset if exist "!AutoCandidatePreset!" del /q "!AutoCandidatePreset!" >nul 2>&1
 exit /b 0
@@ -3794,10 +3703,6 @@ if "%~1"=="7" (set "AutoVar=CFTCP"  & set "AutoMaxVar=MAX_CloudflareCDNTCP"   & 
 if "%~1"=="8" (set "AutoVar=AMZTCP" & set "AutoMaxVar=MAX_AmazonTCP"          & set "AutoName=Amazon CDN TCP")
 if "%~1"=="9" (set "AutoVar=BL"     & set "AutoMaxVar=MAX_Hostlists"          & set "AutoName=Hostlists")
 if "%~1"=="10" (set "AutoVar=CUSTOM" & set "AutoMaxVar=MAX_Custom"            & set "AutoName=Личные списки")
-exit /b
-
-:ConfiguratorAutoStopRunning
-taskkill /F /IM winws2.exe /T >nul 2>&1
 exit /b
 
 :ConfiguratorAutoSetTestVars
@@ -3969,8 +3874,8 @@ if /i "!AutoVar!"=="BL"      set "AutoModuleFile=%ParentDirPath%\tools\Config_Ch
 if /i "!AutoVar!"=="CUSTOM"  set "AutoModuleFile=%ParentDirPath%\tools\Config_Check\domains\custom.txt"
 exit /b
 
-:BuildConfiguratorFix
-"%ParentDirPath%\tools\config_builder\builder.exe" --youtube !YT! --youtubegooglevideo !YTGV! --youtubequic !YTQ! --twitch !TW! --discordupdate !DSUPD! --discord !DS! --discordquic !DSQ! --discordmedia !DSMEDIA! --blacklist !BL! --stun !STUN! --cdn !CDN! --cloudflarecdntcp !CFTCP! --amazontcp !AMZTCP! --amazonudp !AMZUDP! --custom !CUSTOM! --cdn-level !CDN_LVL!
+:ApplyConfigurator
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ParentDirPath%\tools\ApplyConfigurator.ps1" -Root "%ParentDirPath%" -Action "%~1"
 exit /b %ERRORLEVEL%
 
 :BuildConfiguratorFixTemporary
@@ -3981,66 +3886,19 @@ exit /b %ERRORLEVEL%
 
 :START
 cls
-echo.
-
-echo  [*] Сборка стратегий в конфиг на Zapret2 / winws2.exe...
-call :BuildConfiguratorFix
-
-call :ResolveConfiguratorFixConfig
-if defined ConfiguratorFixRel (
-    echo  [*] Запуск...
-    if /I "!ConfiguratorFixExt!"==".txt" (
-        call :StartTextPreset "%ParentDirPath%\configs\Custom\ConfiguratorFix.txt"
-    ) else (
-        start "" "%ParentDirPath%\Configs\Custom\ConfiguratorFix.bat"
-    )
-)
-echo  [*] Проверяем процесс обхода...
-set "BypassProcessName=Winws2.exe"
-call :WaitForProcessByName "!BypassProcessName!" 3
-if errorlevel 1 (
-    echo.
-    echo %COL%[91m ОШИБКА: Процесс обхода ^(!BypassProcessName!^) НЕ ЗАПУЩЕН. %COL%[37m
-    echo.
-) else (
-    echo  [*] Процесс обхода работает, ошибки не обнаружены
-    timeout /t 2 >nul 2>&1
-)
+call :ApplyConfigurator Interactive
+if errorlevel 1 pause >nul
 goto MENU
 
 :START_with_checking
 cls
-echo.
-
-echo  [*] Сборка стратегий в конфиг на Zapret2 / winws2.exe...
-call :BuildConfiguratorFix
-
-call :ResolveConfiguratorFixConfig
-if defined ConfiguratorFixRel (
-    echo  [*] Запуск...
-    if /I "!ConfiguratorFixExt!"==".txt" (
-        call :StartTextPreset "%ParentDirPath%\configs\Custom\ConfiguratorFix.txt"
-    ) else (
-        start "" "%ParentDirPath%\Configs\Custom\ConfiguratorFix.bat"
-    )
-)
-echo  [*] Проверяем процесс обхода...
-set "BypassProcessName=Winws2.exe"
-call :WaitForProcessByName "!BypassProcessName!" 3
+call :ApplyConfigurator Interactive
 if errorlevel 1 (
-    echo.
-    echo %COL%[91m ОШИБКА: Процесс обхода ^(!BypassProcessName!^) НЕ ЗАПУЩЕН. %COL%[37m
-    echo.
-) else (
-    echo  [*] Процесс обхода работает, ошибки не обнаружены
-    timeout /t 2 >nul 2>&1
+    pause >nul
+    goto MENU
 )
 if exist "%ParentDirPath%\tools\Config_Check\config_check.exe" (
-    cls
-    echo %COL%[37m
-    REM Цветной текст
-    for /F "tokens=1,2 delims=#" %%a in ('"prompt #$H#$E# & echo on & for %%b in (1) do rem"') do (set "DEL=%%a" & set "COL=%%b")
-    call :RunConfigCheckInSeparateCmd "!batFile!"
+    call :RunConfigCheckInSeparateCmd "ConfiguratorFix.txt"
 )
 goto MENU
 

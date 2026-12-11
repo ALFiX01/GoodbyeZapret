@@ -1,12 +1,14 @@
 import json
 import argparse
+import ipaddress
+from itertools import combinations
 import sys
 import os
 import re
 from pathlib import Path
 
 # --- Конфигурация ---
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 
 OUTPUT_PRESET = "ConfiguratorFix.txt"
 OUTPUT_REL_PATH = "../../configs/Custom"
@@ -257,8 +259,9 @@ def save_user_config(args, tcp_ports_value="", udp_ports_value=""):
     if not config_dir.exists():
         try:
             config_dir.mkdir(parents=True, exist_ok=True)
-        except:
-            return
+        except OSError as exc:
+            print(f"[ERROR] Could not create settings directory: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
 
     # === 1. Работа с configurator.txt (Остальные настройки) ===
     file_configurator = config_dir / "configurator.txt"
@@ -273,8 +276,9 @@ def save_user_config(args, tcp_ports_value="", udp_ports_value=""):
                     if "=" in line:
                         key, value = line.split("=", 1)
                         config_data[key.strip()] = value.strip()
-        except Exception as e:
-            print(f"REM [WARNING] Failed to read configurator.txt: {e}")
+        except (OSError, UnicodeError) as exc:
+            print(f"[ERROR] Failed to read configurator.txt: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
 
     # Обновляем данные (Короткие ключи)
     updates = {
@@ -316,8 +320,9 @@ def save_user_config(args, tcp_ports_value="", udp_ports_value=""):
         with open(file_configurator, "w", encoding="utf-8") as f:
             for key, value in config_data.items():
                 f.write(f"{key}={value}\n")
-    except Exception as e:
-        print(f"REM [ERROR] Failed to save configurator.txt: {e}")
+    except OSError as exc:
+        print(f"[ERROR] Failed to save configurator.txt: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
     # === 2. ports.bat (tcp/udp) ===
     file_ports = config_dir / PORTS_BAT
@@ -325,8 +330,9 @@ def save_user_config(args, tcp_ports_value="", udp_ports_value=""):
         with open(file_ports, "w", encoding="utf-8") as f:
             f.write(f'set "tcp_portsV={tcp_ports_value}"\n')
             f.write(f'set "udp_portsV={udp_ports_value}"\n')
-    except Exception as e:
-        print(f"REM [ERROR] Failed to save {PORTS_BAT}: {e}")
+    except OSError as exc:
+        print(f"[ERROR] Failed to save {PORTS_BAT}: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
 def fix_zapret_rule(rule):
@@ -436,12 +442,127 @@ def is_empty_port_argument(value: str) -> bool:
     ) is not None
 
 
+def report_profile_overlaps(lines, lists_dir):
+    profiles = [{}]
+    cached_lists = {}
+    for line in lines:
+        if line == "--new":
+            profiles.append({})
+        elif line.startswith("# Profile: "):
+            profiles[-1]["label"] = line.removeprefix("# Profile: ")
+        elif line.startswith("--"):
+            option, _, value = line.partition("=")
+            profiles[-1].setdefault(option, []).append(value.strip('"'))
+
+    def values(profile, option):
+        return {part.strip().lower() for value in profile.get(option, []) for part in value.split(",") if part.strip()}
+
+    def selector(profile, option, literal):
+        items = values(profile, literal)
+        for value in profile.get(option, []):
+            if not value.startswith("{{LISTS}}"):
+                continue
+            if value not in cached_lists:
+                try:
+                    text = (lists_dir / value.removeprefix("{{LISTS}}")).read_text(encoding="utf-8-sig")
+                    cached_lists[value] = {line.partition("#")[0].strip().lower() for line in text.splitlines()} - {""}
+                except (OSError, UnicodeError):
+                    cached_lists[value] = set()
+            items.update(cached_lists[value])
+        return items
+
+    def matching_domain(domain, domains):
+        labels = domain.split(".")
+        return any(".".join(labels[index:]) in domains for index in range(len(labels)))
+
+    def networks(items):
+        result = []
+        for item in items:
+            try:
+                net = ipaddress.ip_network(item, strict=False)
+                result.append((net.version, int(net.network_address), int(net.broadcast_address), str(net)))
+            except ValueError:
+                pass
+        return sorted(result)
+
+    def intersect(left, right):
+        i = j = 0
+        while i < len(left) and j < len(right):
+            v, lo, hi, name = left[i]
+            w, low, high, other = right[j]
+            if v == w and max(lo, low) <= min(hi, high):
+                return name if lo >= low else other
+            if (v, hi) < (w, high):
+                i += 1
+            else:
+                j += 1
+        return None
+
+    def ports(items):
+        if not items:
+            return [(0, 1, 65535, "")]
+        result = []
+        for item in items:
+            if re.fullmatch(r"\d+(?:-\d+)?", item):
+                lo, _, hi = item.partition("-")
+                result.append((0, int(lo), int(hi or lo), lo))
+        return sorted(result)
+
+    candidates = []
+    for index, profile in enumerate(profiles, start=1):
+        if not any(is_filter_profile(option + "=") for option in profile):
+            continue
+        candidates.append((
+            index, profile,
+            selector(profile, "--hostlist", "--hostlist-domains"),
+            selector(profile, "--hostlist-exclude", "--hostlist-exclude-domains"),
+            networks(selector(profile, "--ipset", "--ipset-ip")),
+        ))
+
+    warnings = []
+    for (i, a, hosts, excluded, ips), (j, b, others, other_excluded, other_ips) in combinations(candidates, 2):
+        if "--lua-desync" not in b or a.get("--lua-desync") == b.get("--lua-desync"):
+            continue
+        layers = [(values(a, key), values(b, key)) for key in ("--filter-l3", "--filter-l7")]
+        if any(left and right and not left & right for left, right in layers):
+            continue
+        exclusions = excluded | other_excluded
+        domain = next((
+            host for domain_set, other_set in ((hosts, others), (others, hosts))
+            for host in sorted(domain_set)
+            if (not other_set or matching_domain(host, other_set)) and not matching_domain(host, exclusions)
+        ), None)
+        subnet = intersect(ips, other_ips) if ips and other_ips else next(
+            (net[3] for net in ips or other_ips), None
+        )
+        if (hosts or others) and not domain or ips and other_ips and not subnet:
+            continue
+        for protocol, opposite in (("tcp", "udp"), ("udp", "tcp")):
+            key = "--filter-" + protocol
+            if any("--filter-" + opposite in p and key not in p for p in (a, b)):
+                continue
+            left, right = values(a, key), values(b, key)
+            if not (left or right):
+                continue
+            port = intersect(ports(left), ports(right))
+            if port is None:
+                continue
+            scope = ", ".join(item for item in (domain, subnet) if item)
+            description = f"#{i} -> #{j}: {protocol.upper()}/{port} {scope}".rstrip()
+            warnings.append(f"{description} [{a.get('label', 'base')} -> {b.get('label', 'base')}]")
+    for message in warnings[:12]:
+        print(f"[WARN] Potential profile overlap (first match wins): {message}", file=sys.stderr)
+    if len(warnings) > 12:
+        print(f"[WARN] {len(warnings) - 12} more profile overlaps", file=sys.stderr)
+
+
 def generate_preset_file(args, data):
     services_config = data.get("services", {})
     prefix_rules = data.get("prefix_rules", [])
 
     main_rules = []
     stun_rules = []
+    owners = {}
 
     for arg_name, json_key in SERVICE_MAP.items():
         choice = getattr(args, arg_name, "0")
@@ -452,7 +573,10 @@ def generate_preset_file(args, data):
         selected_rules = strategies.get(choice)
 
         if not selected_rules:
-            continue
+            raise ValueError(f"{json_key}: unknown strategy ID {choice!r}")
+
+        for rule in selected_rules:
+            owners.setdefault(rule, f"{json_key}/{choice}")
 
         if "STUN" in json_key:
             stun_rules.extend(selected_rules)
@@ -483,7 +607,14 @@ def generate_preset_file(args, data):
     # ==========================================
     blob_rules = [r for r in all_rules if is_blob_rule(r)]
     other_rules = [r for r in all_rules if not is_blob_rule(r)]
-    all_rules = blob_rules + other_rules
+    blobs_by_name = {}
+    for rule in blob_rules:
+        for token in split_cmd_arguments(fix_zapret_rule(rule)):
+            name, _, asset = token.partition(":")
+            if name in blobs_by_name and blobs_by_name[name] != asset:
+                raise ValueError(f"{name}: conflicting blob declarations")
+            blobs_by_name[name] = asset
+    all_rules = [f"{name}:{asset}" for name, asset in blobs_by_name.items()] + other_rules
 
     # --- НОВЫЙ КОД: извлечение портов и подстановка в префиксные правила ---
     def extract_ports_from_rules(rules, proto):
@@ -585,6 +716,8 @@ def generate_preset_file(args, data):
         tokens = split_cmd_arguments(cleaned_rule)
         if is_filter_profile(cleaned_rule) and i != last_filter_index and "--new" not in tokens:
             tokens.append("--new")
+        if is_filter_profile(cleaned_rule):
+            preset_lines.append(f"# Profile: {owners[rule]}")
 
         for token in tokens:
             if not token:
@@ -601,6 +734,11 @@ def generate_preset_file(args, data):
         output_dir = resolve_output_dir()
         out_path = output_dir / OUTPUT_PRESET
 
+    if getattr(args, "report_overlaps", True):
+        base = get_base_path()
+        project_dir = base.parents[1] if getattr(sys, "frozen", False) else base.parents[1] / "Project"
+        report_profile_overlaps(preset_lines, project_dir / "lists")
+
     try:
         with open(out_path, "w", encoding="utf-8") as f:
             f.write("\n".join(preset_lines) + "\n")
@@ -616,6 +754,7 @@ def main():
     parser.add_argument("--get-limits", action="store_true")
     parser.add_argument("--output", help="write the generated preset to this path")
     parser.add_argument("--no-save", action="store_true", help="do not update persistent user settings")
+    parser.add_argument("--no-overlap-report", dest="report_overlaps", action="store_false")
 
     parser.add_argument("--youtube", default="0")
     parser.add_argument("--youtubegooglevideo", default="0")
@@ -643,7 +782,10 @@ def main():
     if args.get_limits:
         export_limits(data)
     else:
-        tcp_ports_value, udp_ports_value = generate_preset_file(args, data)
+        try:
+            tcp_ports_value, udp_ports_value = generate_preset_file(args, data)
+        except ValueError as exc:
+            parser.error(str(exc))
         if not args.no_save:
             save_user_config(args, tcp_ports_value, udp_ports_value)
 
