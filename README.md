@@ -15,9 +15,6 @@
     <a href="https://pay.cloudtips.ru/p/b98d1870">
       <img src="https://img.shields.io/badge/Поддержать_разработчика-ff6f91?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Поддержать разработчика">
     </a>
-    <a href="https://t.me/+QUADX-YqFUJhM2Fi">
-      <img src="https://img.shields.io/badge/Telegram_канал-27a5e7?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram канал">
-    </a>
   </p>
 </div>
 
